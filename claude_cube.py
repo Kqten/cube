@@ -505,9 +505,7 @@ PEEK_SHOW = 0.25      # show a peek once its face is this hidden (view-space z o
 PEEK_DIST = 3.55      # how far from the centre peeks float, in cube units
 PEEK_SCALE = 0.6
 PEEK_TILT = 0.75      # how far peeks turn to face the viewer (1 = flat on)
-PEEK_FIT = {None: 1.0, "edges": 0.9, "faces": 0.64}  # shrink the scene so peeks fit
-PEEK_THICK = 0.4      # sticker thickness in edge-peek mode, in cubie widths
-THICK_FADE = 0.3      # faces turned further towards you than this stay flat
+PEEK_FIT = {None: 1.0, "edges": 0.95, "faces": 0.64}  # shrink the scene so peeks fit
 PEEK_MODES = [None, "edges", "faces"]
 
 
@@ -551,7 +549,6 @@ class Renderer:
         self._focal = 1.0
         self.fit = 1.0  # extra scale so peeks have room
         self.antialias = True
-        self._thick = 0.0
 
     # ── setup ──────────────────────────────────────────────────────────────
     def focal(self, zoom: float) -> float:
@@ -601,7 +598,6 @@ class Renderer:
         self._buf = (self.bg[:], [0.0] * (W * H), [0] * (W * H))
         V = cam.matrix()
         self._view, self._focal = V, self.focal(zoom)
-        self._thick = PEEK_THICK if peeks == "edges" else 0.0
 
         A = axis_matrix(anim[0], anim[2]) if anim else None
         VA = mat_mul(V, A) if anim else None
@@ -623,6 +619,8 @@ class Renderer:
 
         if peeks == "faces":
             self._peeks(cube, V, anim, A)
+        elif peeks == "edges":
+            self._edge_peeks(cube, V, anim, VA)
 
         color = self._buf[0]
         for pt in particles:
@@ -686,13 +684,6 @@ class Renderer:
             cvx = m00 * fx + m01 * fy + m02 * fz
             cvy = m10 * fx + m11 * fy + m12 * fz
             cvz = m20 * fx + m21 * fy + m22 * fz
-            if self._thick and letter is not None:
-                # thick stickers: faces seen edge-on or from behind get raised
-                # slabs whose sides peek out past the silhouette
-                fade = 1.0 - nz / THICK_FADE
-                if fade > 0:
-                    fade = 1.0 if fade >= 1 else fade * fade * (3 - 2 * fade)
-                    self._slab(M, p, n, letter, self._thick * fade, pid, nz)
             if -nx * cvx - ny * cvy + nz * (DIST - cvz) <= 0:
                 return  # back face
 
@@ -731,51 +722,72 @@ class Renderer:
         self._tri(color, depth, pick, a, b, c, 0, 0, 1, 0, 1, 1, palette, plastic, pid)
         self._tri(color, depth, pick, a, c, d, 0, 0, 1, 1, 0, 1, palette, plastic, pid)
 
-    def _slab(self, M, p, n, letter, t, pid, nz) -> None:
-        """A sticker as a solid tile of thickness t standing proud of its face."""
-        inset = 1 - 2 * (0.5 - STICKER_HALF)
-        cx_, cy_, cz_ = p[0] + 0.5 * n[0], p[1] + 0.5 * n[1], p[2] + 0.5 * n[2]
-        base = [(cx_ + (o[0] - 0.5 * n[0]) * inset, cy_ + (o[1] - 0.5 * n[1]) * inset,
-                 cz_ + (o[2] - 0.5 * n[2]) * inset) for o in FACE_CORNERS[n]]
-        top = [(x + t * n[0], y + t * n[1], z + t * n[2]) for x, y, z in base]
-        rgb = STICKER_RGB[letter]
-        for i in range(4):
-            j = (i + 1) % 4
-            mid = [(base[i][k] + base[j][k]) / 2 - (cx_, cy_, cz_)[k] for k in range(3)]
-            wall_n = normalize(mid)
-            self._quad(M, (base[i], base[j], top[j], top[i]), wall_n, rgb, pid, 0.8)
-        if nz > 0:
-            self._quad(M, top, n, rgb, pid, 1.0)
+    def _edge_peeks(self, cube: Cube, V: tuple, anim, VA) -> None:
+        """Outline the silhouette with the hidden stickers that sit just behind it.
 
-    def _quad(self, M, pts, normal, rgb, pid, shade) -> None:
-        """A flat-coloured quad (world-space corners), lit and back-face culled."""
-        (m00, m01, m02), (m10, m11, m12), (m20, m21, m22) = M
-        nx = m00 * normal[0] + m01 * normal[1] + m02 * normal[2]
-        ny = m10 * normal[0] + m11 * normal[1] + m12 * normal[2]
-        nz = m20 * normal[0] + m21 * normal[1] + m22 * normal[2]
-        view = []
-        for wx, wy, wz in pts:
-            view.append((m00 * wx + m01 * wy + m02 * wz,
-                         m10 * wx + m11 * wy + m12 * wz,
-                         m20 * wx + m21 * wy + m22 * wz))
-        cvx = sum(v[0] for v in view) / 4
-        cvy = sum(v[1] for v in view) / 4
-        cvz = sum(v[2] for v in view) / 4
-        if -nx * cvx - ny * cvy + nz * (DIST - cvz) <= 0:
-            return
-        lx, ly, lz = LIGHT
-        lam = nx * lx + ny * ly + nz * lz
-        k = (AMBIENT + DIFFUSE * (lam if lam > 0 else 0)) * shade
-        col = pack(tuple(ch * k for ch in rgb))
-        f, cx, cy = self._focal, self.w * 0.5, self.h * 0.5
-        sp = []
-        for vx, vy, vz in view:
-            iz = 1.0 / (DIST - vz)
-            sp.append((cx + vx * f * iz, cy - vy * f * iz, iz))
+        A cubie edge is on the silhouette when one of its two stickers faces us
+        and the other faces away. Each such edge gets a flat band of constant
+        screen width, just outside the outline, in the hidden sticker's colour."""
+        W, H = self.w, self.h
+        f, cx, cy = self._focal, W * 0.5, H * 0.5
+        width = max(2.0, min(5.0, 0.03 * min(W, H)))  # band thickness, pixels
+        gap = 0.7                                     # clear of the cube's own edge
         color, depth, pick = self._buf
-        a, b, c, d = sp
-        self._tri(color, depth, pick, a, b, c, 0, 0, 1, 0, 1, 1, None, col, pid)
-        self._tri(color, depth, pick, a, c, d, 0, 0, 1, 1, 0, 1, None, col, pid)
+
+        def proj(M, q):
+            vx = M[0][0] * q[0] + M[0][1] * q[1] + M[0][2] * q[2]
+            vy = M[1][0] * q[0] + M[1][1] * q[1] + M[1][2] * q[2]
+            vz = M[2][0] * q[0] + M[2][1] * q[1] + M[2][2] * q[2]
+            iz = 1.0 / (DIST - vz)
+            return cx + vx * f * iz, cy - vy * f * iz, iz
+
+        def faces_us(M, p, n):
+            fx, fy, fz = p[0] + 0.5 * n[0], p[1] + 0.5 * n[1], p[2] + 0.5 * n[2]
+            nx = M[0][0] * n[0] + M[0][1] * n[1] + M[0][2] * n[2]
+            ny = M[1][0] * n[0] + M[1][1] * n[1] + M[1][2] * n[2]
+            nz = M[2][0] * n[0] + M[2][1] * n[1] + M[2][2] * n[2]
+            vx = M[0][0] * fx + M[0][1] * fy + M[0][2] * fz
+            vy = M[1][0] * fx + M[1][1] * fy + M[1][2] * fz
+            vz = M[2][0] * fx + M[2][1] * fy + M[2][2] * fz
+            return -nx * vx - ny * vy + nz * (DIST - vz) > 0
+
+        for idx, c in enumerate(cube.cubies):
+            if len(c.stickers) < 2:
+                continue
+            p = c.pos
+            M = VA if anim and p[anim[0]] in anim[1] else V
+            seen = {n: faces_us(M, p, n) for n in c.stickers}
+            for front, shown in seen.items():
+                if not shown:
+                    continue
+                for back, letter in c.stickers.items():
+                    if seen[back] or back == front:
+                        continue
+                    # the shared edge runs along the third axis
+                    t = tuple(1 if not (front[i] or back[i]) else 0 for i in range(3))
+                    e = tuple(p[i] + 0.5 * front[i] + 0.5 * back[i] for i in range(3))
+                    trim = 0.5 - (0.5 - STICKER_HALF) * 1.2  # gaps like the sticker borders
+                    x0, y0, w0 = proj(M, tuple(e[i] - trim * t[i] for i in range(3)))
+                    x1, y1, w1 = proj(M, tuple(e[i] + trim * t[i] for i in range(3)))
+                    sx, sy, _ = proj(M, tuple(p[i] + 0.5 * front[i] for i in range(3)))
+                    ex, ey = x1 - x0, y1 - y0
+                    l = math.hypot(ex, ey)
+                    if l < 0.3:
+                        continue
+                    ox, oy = -ey / l, ex / l
+                    if ox * (x0 - sx) + oy * (y0 - sy) < 0:  # point away from the face
+                        ox, oy = -ox, -oy
+                    k = (AMBIENT + DIFFUSE) * 0.82
+                    col = pack(tuple(ch * k for ch in STICKER_RGB[letter]))
+                    pid = idx * 8 + NORMAL_INDEX[back] + 1
+                    w0 *= 0.995
+                    w1 *= 0.995
+                    a = (x0 + ox * gap, y0 + oy * gap, w0)
+                    b = (x1 + ox * gap, y1 + oy * gap, w1)
+                    c2 = (x1 + ox * (gap + width), y1 + oy * (gap + width), w1)
+                    d = (x0 + ox * (gap + width), y0 + oy * (gap + width), w0)
+                    self._tri(color, depth, pick, a, b, c2, 0, 0, 1, 0, 1, 1, None, col, pid)
+                    self._tri(color, depth, pick, a, c2, d, 0, 0, 1, 1, 0, 1, None, col, pid)
 
     def _tri(self, color, depth, pick, p0, p1, p2,
              u0, v0, u1, v1, u2, v2, palette, plastic, pid) -> None:
@@ -1296,7 +1308,7 @@ class App:
         elif k == "p":
             self.peeks = PEEK_MODES[(PEEK_MODES.index(self.peeks) + 1) % len(PEEK_MODES)]
             self.flash({None: "Peeks off",
-                        "edges": "Edge peeks: thick stickers show hidden faces at the silhouette",
+                        "edges": "Edge peeks: the outline shows the hidden stickers behind each edge",
                         "faces": "Face peeks: hidden faces float beside the cube, X-ray style",
                         }[self.peeks], 3)
         elif k == "a":
