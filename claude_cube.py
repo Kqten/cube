@@ -53,15 +53,47 @@ PLASTIC_RGB = (20, 20, 24)
 
 # name -> (axis, layers, quarter turns about +axis that make one clockwise turn)
 # Clockwise is judged looking at the named face from outside the cube.
-MOVE_DEFS = {
-    "R": (0, (1,), -1), "L": (0, (-1,), 1), "M": (0, (0,), 1),
-    "U": (1, (1,), -1), "D": (1, (-1,), 1), "E": (1, (0,), 1),
-    "F": (2, (1,), -1), "B": (2, (-1,), 1), "S": (2, (0,), -1),
-    "Rw": (0, (1, 0), -1), "Lw": (0, (-1, 0), 1),
-    "Uw": (1, (1, 0), -1), "Dw": (1, (-1, 0), 1),
-    "Fw": (2, (1, 0), -1), "Bw": (2, (-1, 0), 1),
-    "x": (0, (-1, 0, 1), -1), "y": (1, (-1, 0, 1), -1), "z": (2, (-1, 0, 1), -1),
-}
+# Filled in by configure() for the chosen size.
+MOVE_DEFS: dict[str, tuple] = {}
+SIZE = 3
+COORDS: list = []   # layer coordinates along each axis, e.g. -1 0 1, or -1.5 -0.5 0.5 1.5
+OUTER = 1           # coordinate of the outer layers
+
+# face -> (axis, sign of its normal, quarter-turn direction for clockwise)
+_FACE_AXES = {"R": (0, 1, -1), "L": (0, -1, 1), "U": (1, 1, -1),
+              "D": (1, -1, 1), "F": (2, 1, -1), "B": (2, -1, 1)}
+
+
+def configure(n: int) -> None:
+    """Set up the cube size. Layer coordinates step by 1 and are centred on 0,
+    so a 3x3 uses -1 0 1 and a 4x4 uses ±0.5 ±1.5 (halves rotate exactly)."""
+    global SIZE, OUTER
+    if not 2 <= n <= 9:
+        raise ValueError("cube size must be between 2 and 9")
+    SIZE = n
+    h = (n - 1) / 2
+    COORDS[:] = [int(i - h) if n % 2 else i - h for i in range(n)]
+    OUTER = COORDS[-1]
+    defs = {}
+    for face, (ax, sg, d) in _FACE_AXES.items():
+        defs[face] = (ax, (sg * OUTER,), d)
+    if n >= 3:
+        inner = tuple(COORDS[1:-1])
+        defs["M"], defs["E"], defs["S"] = (0, inner, 1), (1, inner, 1), (2, inner, -1)
+        for face, (ax, sg, d) in _FACE_AXES.items():
+            defs[face + "w"] = (ax, (sg * OUTER, sg * (OUTER - 1)), d)
+    everything = tuple(COORDS)
+    defs["x"], defs["y"], defs["z"] = (0, everything, -1), (1, everything, -1), (2, everything, -1)
+    for face, (ax, sg, d) in _FACE_AXES.items():
+        for k in range(2, n // 2 + 1):          # 2R: just the 2nd layer in from R
+            defs[f"{k}{face}"] = (ax, (sg * (OUTER - k + 1),), d)
+        for k in range(3, n):                   # 3Rw: the outer three layers
+            defs[f"{k}{face}w"] = (ax, tuple(sg * (OUTER - j) for j in range(k)), d)
+    MOVE_DEFS.clear()
+    MOVE_DEFS.update(defs)
+
+
+configure(3)
 
 NORMALS = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
 NORMAL_INDEX = {n: i for i, n in enumerate(NORMALS)}
@@ -119,7 +151,7 @@ class Move:
         return isinstance(other, Move) and (self.name, self.turns) == (other.name, other.turns)
 
 
-_TOKEN = re.compile(r"([URFDLBMES]w?|[urfdlbxyz])(2'|'2|2|'|’)?")
+_TOKEN = re.compile(r"(\d?[URFDLB]w?|[MES]|[urfdlbxyz])(2'|'2|2|'|’)?")
 
 
 def parse_moves(text: str) -> list[Move]:
@@ -137,18 +169,16 @@ def parse_moves(text: str) -> list[Move]:
         if name in "urfdlb":
             name = name.upper() + "w"
         turns = 2 if "2" in suffix else (-1 if suffix else 1)
+        if name not in MOVE_DEFS:
+            raise ValueError(f"{name} isn't a move on a {SIZE}×{SIZE}")
         out.append(Move(name, turns))
         i = m.end()
     return out
 
 
-def move_for(axis: int, layer: int, quarters: int) -> Move:
+def move_for(axis: int, layer, quarters: int) -> Move:
     """The named single-layer move that turns `layer` by one quarter about +axis."""
-    for name in "RLUDFBMES":
-        ax, layers, sign = MOVE_DEFS[name]
-        if ax == axis and layers == (layer,):
-            return Move(name, quarters * sign)
-    raise ValueError("no such layer")
+    return named(axis, (layer,), quarters)
 
 
 def named(axis: int, layers: tuple, quarters: int) -> Move:
@@ -187,11 +217,14 @@ def remap(move: Move, frame: list, to_world: bool = True) -> Move:
     return named(k, tuple(l * s for l in move.layers), move.quarters * s)
 
 
-def random_scramble(n: int = 25, rng=random) -> list[Move]:
+def random_scramble(n: int | None = None, rng=random) -> list[Move]:
+    """Random-move scramble in the WCA style: outer turns, plus Rw Uw Fw on 4x4+."""
+    n = n or {2: 11, 3: 25, 4: 40, 5: 60}.get(SIZE, 80)
+    pool = list("URFDLB") + (["Rw", "Uw", "Fw"] if SIZE >= 4 else [])
     out: list[Move] = []
     axis, used = None, set()
     while len(out) < n:
-        face = rng.choice("URFDLB")
+        face = rng.choice(pool)
         ax = MOVE_DEFS[face][0]
         if ax == axis and face in used:
             continue  # no "R R" and no "R L R"
@@ -226,13 +259,13 @@ class Cube:
 
     def reset(self) -> None:
         self.cubies: list[Cubie] = []
-        for x in (-1, 0, 1):
-            for y in (-1, 0, 1):
-                for z in (-1, 0, 1):
+        for x in COORDS:
+            for y in COORDS:
+                for z in COORDS:
                     p = (x, y, z)
                     st = {n: f for f, n in FACE_NORMALS.items()
-                          if p[0] * n[0] + p[1] * n[1] + p[2] * n[2] == 1}
-                    self.cubies.append(Cubie(p, st))  # (0,0,0) is the core
+                          if p[0] * n[0] + p[1] * n[1] + p[2] * n[2] == OUTER}
+                    self.cubies.append(Cubie(p, st))  # inner ones fill the gaps mid-turn
 
     def apply(self, move: Move) -> None:
         axis, layers, q = move.axis, move.layers, move.quarters
@@ -254,15 +287,16 @@ class Cube:
         return True
 
     def net(self) -> dict[str, list[list[str]]]:
-        """Each face as a 3×3 grid of home-face letters."""
+        """Each face as an N×N grid of home-face letters."""
         at = {c.pos: c for c in self.cubies}
         out = {}
         for face, (n, r, d) in self.NET_AXES.items():
             grid = []
-            for row in range(3):
+            for row in range(SIZE):
                 line = []
-                for col in range(3):
-                    p = tuple(n[i] + (col - 1) * r[i] + (row - 1) * d[i] for i in range(3))
+                for col in range(SIZE):
+                    p = tuple(n[i] * OUTER + COORDS[col] * r[i] + COORDS[row] * d[i]
+                              for i in range(3))
                     line.append(at[p].stickers[n])
                 grid.append(line)
             out[face] = grid
@@ -443,20 +477,24 @@ class Camera:
         self.v_yaw = self.v_pitch = 0.0
 
     def step(self, axis: int, sign: int) -> None:
-        """Arrow keys in snap mode. Each view is (orientation, left/right, up/down):
-        a step first swaps which side shows; past that, it rolls the cube a
-        quarter turn and shows the near side again. Left/right walks round the
-        cube in 8 stops; up/down rolls it front→bottom→back→top, side face kept."""
+        """Arrow keys in snap mode. Each view is (orientation, left/right, up/down).
+
+        Left/right first swaps which side face shows, then turns the cube a
+        quarter: 8 stops around. Up/down always rolls the cube a quarter turn and
+        tilts to show the face that just left the front, so repeated presses
+        tumble it steadily instead of rocking back and forth."""
         g, ys, ps = nearest_snap(self.qt)
-        cur = ps if axis == 0 else ys
-        if cur == -sign:
-            cur = sign
+        roll = True
+        if axis == 1 and ys == -sign:
+            ys, roll = sign, False
+        elif axis == 1:
+            ys = -sign
         else:
-            cur = -sign
+            ps = -sign
+        if roll:
             quarter = axis_matrix(axis, sign * math.pi / 2)
             g = _group_index(mat_mul(quarter, CUBE_GROUP[g]))
-        key = (g, ys, cur) if axis == 0 else (g, cur, ps)
-        self.qt = SNAP_VIEWS[key]
+        self.qt = SNAP_VIEWS[(g, ys, ps)]
 
     def update(self, dt: float, dragging: bool) -> None:
         if not dragging and (self.v_yaw or self.v_pitch):
@@ -547,6 +585,7 @@ class Renderer:
         self._esc: dict[int, str] = {}
         self._view = None
         self._focal = 1.0
+        self.dist = DIST
         self.fit = 1.0  # extra scale so peeks have room
         self.antialias = True
 
@@ -584,7 +623,7 @@ class Renderer:
         vx = V[0][0] * p[0] + V[0][1] * p[1] + V[0][2] * p[2]
         vy = V[1][0] * p[0] + V[1][1] * p[1] + V[1][2] * p[2]
         vz = V[2][0] * p[0] + V[2][1] * p[1] + V[2][2] * p[2]
-        s = f / (DIST - vz)
+        s = f / (self.dist - vz)
         return self.w / 2 + vx * s, self.h / 2 - vy * s
 
     # ── frame ──────────────────────────────────────────────────────────────
@@ -598,6 +637,8 @@ class Renderer:
         self._buf = (self.bg[:], [0.0] * (W * H), [0] * (W * H))
         V = cam.matrix()
         self._view, self._focal = V, self.focal(zoom)
+        # bigger cubes are bigger in world units; back the camera off to match
+        self.dist = DIST * SIZE / 3
 
         A = axis_matrix(anim[0], anim[2]) if anim else None
         VA = mat_mul(V, A) if anim else None
@@ -611,7 +652,7 @@ class Renderer:
                 for s in (-1, 1):
                     n = tuple(s if i == ax else 0 for i in range(3))
                     nb = p[ax] + s
-                    if n not in c.stickers and -1 <= nb <= 1 and (nb in layers) != moving:
+                    if n not in c.stickers and -OUTER <= nb <= OUTER and (nb in layers) != moving:
                         faces.append((n, None))
             M = VA if moving else V
             for n, letter in faces:
@@ -645,13 +686,13 @@ class Renderer:
             if l < 0.4:
                 hx, hy = hx + (0.4 - l) * 0.6, hy + (0.4 - l) * 0.8
                 l = math.hypot(hx, hy)
-            ox, oy = hx / l * PEEK_DIST, hy / l * PEEK_DIST
+            ox, oy = (hx / l * PEEK_DIST * SIZE / 3, hy / l * PEEK_DIST * SIZE / 3)
             # mirror the cube through the plane perpendicular to h: the hidden
             # face lands at -1.5h, laid out as if seen through the cube
             R = tuple(tuple((1 if i == j else 0) - 2 * h[i] * h[j] for j in range(3)) for i in range(3))
             VR = mat_mul(V, R)
             VRA = mat_mul(VR, A) if anim else None
-            c = tuple(-1.5 * x for x in hv)
+            c = tuple(-SIZE / 2 * x for x in hv)
             # tilt it most of the way to face the camera
             nr = tuple(-x for x in hv)
             B = _rotation_between(nr, (0.0, 0.0, 1.0), PEEK_TILT)
@@ -684,7 +725,7 @@ class Renderer:
             cvx = m00 * fx + m01 * fy + m02 * fz
             cvy = m10 * fx + m11 * fy + m12 * fz
             cvz = m20 * fx + m21 * fy + m22 * fz
-            if -nx * cvx - ny * cvy + nz * (DIST - cvz) <= 0:
+            if -nx * cvx - ny * cvy + nz * (self.dist - cvz) <= 0:
                 return  # back face
 
         lx, ly, lz = LIGHT
@@ -702,7 +743,7 @@ class Renderer:
         else:
             palette = None
 
-        f, cx, cy = self._focal, self.w * 0.5, self.h * 0.5
+        f, cx, cy, dist = self._focal, self.w * 0.5, self.h * 0.5, self.dist
         pts = []
         for ox_, oy_, oz_ in FACE_CORNERS[n]:
             wx, wy, wz = p[0] + ox_, p[1] + oy_, p[2] + oz_
@@ -714,7 +755,7 @@ class Renderer:
                 vx = (b00 * dx + b01 * dy + b02 * dz) * S + ox
                 vy = (b10 * dx + b11 * dy + b12 * dz) * S + oy
                 vz = (b20 * dx + b21 * dy + b22 * dz) * S
-            iz = 1.0 / (DIST - vz)
+            iz = 1.0 / (dist - vz)
             pts.append((cx + vx * f * iz, cy - vy * f * iz, iz))
 
         color, depth, pick = self._buf
@@ -729,16 +770,15 @@ class Renderer:
         and the other faces away. Each such edge gets a flat band of constant
         screen width, just outside the outline, in the hidden sticker's colour."""
         W, H = self.w, self.h
-        f, cx, cy = self._focal, W * 0.5, H * 0.5
+        f, cx, cy, dist = self._focal, W * 0.5, H * 0.5, self.dist
         width = max(2.0, min(5.0, 0.03 * min(W, H)))  # band thickness, pixels
         gap = 0.7                                     # clear of the cube's own edge
-        color, depth, pick = self._buf
 
         def proj(M, q):
             vx = M[0][0] * q[0] + M[0][1] * q[1] + M[0][2] * q[2]
             vy = M[1][0] * q[0] + M[1][1] * q[1] + M[1][2] * q[2]
             vz = M[2][0] * q[0] + M[2][1] * q[1] + M[2][2] * q[2]
-            iz = 1.0 / (DIST - vz)
+            iz = 1.0 / (dist - vz)
             return cx + vx * f * iz, cy - vy * f * iz, iz
 
         def faces_us(M, p, n):
@@ -749,7 +789,7 @@ class Renderer:
             vx = M[0][0] * fx + M[0][1] * fy + M[0][2] * fz
             vy = M[1][0] * fx + M[1][1] * fy + M[1][2] * fz
             vz = M[2][0] * fx + M[2][1] * fy + M[2][2] * fz
-            return -nx * vx - ny * vy + nz * (DIST - vz) > 0
+            return -nx * vx - ny * vy + nz * (dist - vz) > 0
 
         for idx, c in enumerate(cube.cubies):
             if len(c.stickers) < 2:
@@ -780,14 +820,50 @@ class Renderer:
                     k = (AMBIENT + DIFFUSE) * 0.82
                     col = pack(tuple(ch * k for ch in STICKER_RGB[letter]))
                     pid = idx * 8 + NORMAL_INDEX[back] + 1
-                    w0 *= 0.995
-                    w1 *= 0.995
-                    a = (x0 + ox * gap, y0 + oy * gap, w0)
-                    b = (x1 + ox * gap, y1 + oy * gap, w1)
-                    c2 = (x1 + ox * (gap + width), y1 + oy * (gap + width), w1)
-                    d = (x0 + ox * (gap + width), y0 + oy * (gap + width), w0)
-                    self._tri(color, depth, pick, a, b, c2, 0, 0, 1, 0, 1, 1, None, col, pid)
-                    self._tri(color, depth, pick, a, c2, d, 0, 0, 1, 1, 0, 1, None, col, pid)
+                    self._band(x0, y0, x1, y1, ox, oy, gap, width, col, pid, min(w0, w1) * 0.995)
+
+    def _band(self, x0, y0, x1, y1, ox, oy, gap, width, col, pid, z) -> None:
+        """An anti-aliased pill along (x0,y0)-(x1,y1), offset outward along (ox,oy),
+        blended over whatever is behind it (but never over the cube itself)."""
+        color, depth, pick = self._buf
+        W, H = self.w, self.h
+        ex, ey = x1 - x0, y1 - y0
+        length = math.hypot(ex, ey)
+        ux, uy = ex / length, ey / length
+        hl, hw = length / 2, width / 2
+        mx = (x0 + x1) / 2 + ox * (gap + hw)
+        my = (y0 + y1) / 2 + oy * (gap + hw)
+        rad = min(hl, hw) * 0.9
+        cl, cw = hl - rad, hw - rad
+        reach = hl + hw + 1
+        cr, cg, cb = col >> 16, (col >> 8) & 255, col & 255
+        aa = self.antialias
+        for py in range(max(0, int(my - reach)), min(H, int(my + reach) + 1)):
+            dy = py + 0.5 - my
+            row = py * W
+            for px in range(max(0, int(mx - reach)), min(W, int(mx + reach) + 1)):
+                dx = px + 0.5 - mx
+                qx = abs(dx * ux + dy * uy) - cl
+                qy = abs(dx * ox + dy * oy) - cw
+                if qx > 0 and qy > 0:
+                    sdf = math.sqrt(qx * qx + qy * qy) - rad
+                else:
+                    sdf = (qx if qx > qy else qy) - rad
+                a = 0.5 - sdf if aa else (1.0 if sdf <= 0 else 0.0)
+                if a <= 0:
+                    continue
+                i = row + px
+                if depth[i] >= z:
+                    continue  # the cube is in front here
+                if a >= 1:
+                    color[i] = col
+                else:
+                    o = color[i]
+                    r_, g_, b_ = o >> 16, (o >> 8) & 255, o & 255
+                    color[i] = ((int(r_ + (cr - r_) * a) << 16) | (int(g_ + (cg - g_) * a) << 8)
+                                | int(b_ + (cb - b_) * a))
+                if a > 0.5:
+                    pick[i] = pid
 
     def _tri(self, color, depth, pick, p0, p1, p2,
              u0, v0, u1, v1, u2, v2, palette, plastic, pid) -> None:
@@ -903,7 +979,9 @@ class Renderer:
 # ═════════════════════════════════════════════════════════════════════════════
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-PANEL_W = 34
+def panel_width() -> int:
+    """Wide enough for the flat net: four faces across, 2 columns per sticker."""
+    return max(34, 4 * SIZE * (2 if SIZE <= 4 else 1) + 3 + 6)
 PANEL_BG = (17, 18, 25)
 INK = (205, 208, 220)
 DIM = (105, 110, 132)
@@ -959,7 +1037,8 @@ def fmt_time(t: float | None) -> str:
 HELP_LINES = [
     ("TURN", "r u f l d b  (as seen)"),
     ("", "shift = counter-clockwise"),
-    ("SLICE", "m e s"),
+    ("SLICE", "m e s  (all inner layers)"),
+    ("LAYER", "2 r = 2R   w r = Rw"),
     ("ROTATE", "x y z  (whole cube)"),
     ("", ""),
     ("MOUSE", "drag a sticker to turn"),
@@ -1026,6 +1105,7 @@ class App:
         self.show_help = False
         self.show_panel = True
         self.snap = False                  # snap the view to 65/35 angles
+        self.prefix = ""                   # pending layer prefix: digits and/or "w"
         self.peeks = None                  # None | "edges" (thick stickers) | "faces"
         self.prompt: str | None = None
         self.msg, self.msg_until = "", 0.0
@@ -1291,13 +1371,29 @@ class App:
     def on_key(self, k: str) -> None:
         if self.prompt is not None:
             return self.on_prompt_key(k)
+        if len(k) == 1 and k in "23456789w":
+            # layer prefix: "2" then r = 2R (2nd layer), "w" then r = Rw, "3w" r = 3Rw
+            self.prefix += k
+            self.flash(f"{self.prefix} … now a face key", 2)
+            return
+        prefix, self.prefix = self.prefix, ""
         if k in ("q", "\x03"):
             self.running = False
         elif k == "esc":
             if self.show_help:
                 self.show_help = False
         elif k.lower() in "urfdlbmes" and len(k) == 1:
-            self.play([Move(k.upper(), 1 if k.islower() else -1)])
+            name = k.upper()
+            if prefix:
+                digits = "".join(ch for ch in prefix if ch.isdigit())[-1:]
+                wide = "w" in prefix
+                if wide and digits == "2":
+                    digits = ""
+                name = f"{digits}{name}{'w' if wide else ''}"
+            if name not in MOVE_DEFS:
+                self.flash(f"{name} isn't a move on a {SIZE}×{SIZE}", 2)
+                return
+            self.play([Move(name, 1 if k.islower() else -1)])
         elif k in "xyzXYZ" and len(k) == 1:
             self.play([Move(k.lower(), 1 if k.islower() else -1)])
         elif k == "g":
@@ -1399,7 +1495,7 @@ class App:
     # ── drawing ────────────────────────────────────────────────────────────
     def layout(self) -> tuple[int, int, int]:
         cols, rows = shutil.get_terminal_size((100, 34))
-        panel = PANEL_W if self.show_panel and cols >= 70 and rows >= 12 else 0
+        panel = panel_width() if self.show_panel and cols >= 70 and rows >= 12 else 0
         return cols, rows, panel
 
     def panel_lines(self, height: int) -> list[str]:
@@ -1407,8 +1503,8 @@ class App:
         add = L.append
         title = "".join(fg(STICKER_RGB[f]) + "■" for f in "RLUDFB")
         add("")
-        add(f"  {title}  {BOLD}{fg(INK)}TERMINAL CUBE{NOBOLD}")
-        add(f"  {fg((45, 48, 64))}{'─' * (PANEL_W - 4)}")
+        add(f"  {title}  {BOLD}{fg(INK)}TERMINAL CUBE {SIZE}×{SIZE}{NOBOLD}")
+        add(f"  {fg((45, 48, 64))}{'─' * (panel_width() - 4)}")
 
         t = self.elapsed()
         tcol = {"running": INK, "solved": GOOD}.get(self.state, (70, 74, 92))
@@ -1429,11 +1525,12 @@ class App:
         }[self.state]
         add(f"  {fg(dot)}●{fg(INK)} {label}")
         add("")
-        centre = {c.pos: c for c in self.cube.cubies}
         (rk, rs), (uk, us), (fk, fs) = self.frame()
+
         def swatch(k, s):
             n = tuple(s if i == k else 0 for i in range(3))
-            return fg(STICKER_RGB[centre[n].stickers[n]]) + "██"
+            letters = [c.stickers[n] for c in self.cube.cubies if n in c.stickers]
+            return fg(STICKER_RGB[max(set(letters), key=letters.count)]) + "██"
         add(f"  {fg(DIM)}front {swatch(fk, fs)}  {fg(DIM)}top {swatch(uk, us)}"
             f"  {fg(DIM)}right {swatch(rk, rs)}")
         on = lambda b: f"{fg(GOOD)}on " if b else f"{fg(DIM)}off"
@@ -1448,20 +1545,21 @@ class App:
         else:
             net = self.cube.net()
             layout = (("", "U", "", ""), ("L", "F", "R", "B"), ("", "D", "", ""))
+            cell = "██" if SIZE <= 4 else "█"
             for band in layout:
-                for row in range(3):
+                for row in range(SIZE):
                     cells = []
                     for face in band:
                         if face:
-                            cells.append("".join(fg(STICKER_RGB[net[face][row][c]]) + "██"
-                                                 for c in range(3)))
+                            cells.append("".join(fg(STICKER_RGB[net[face][row][c]]) + cell
+                                                 for c in range(SIZE)))
                         else:
-                            cells.append("      ")
+                            cells.append(" " * (len(cell) * SIZE))
                     add("   " + " ".join(cells).rstrip())
             add("")
             add(f"  {fg(DIM)}history")
             hist = " ".join(map(str, self.history)) or "—"
-            width = PANEL_W - 4
+            width = panel_width() - 4
             wrapped = []
             line = ""
             for tok in hist.split():
@@ -1480,7 +1578,7 @@ class App:
         del L[height - 1:]
         add(f"  {fg(DIM)}? help   space scramble   q quit")
         pb = bg(PANEL_BG)
-        return [pb + fit(line, PANEL_W) + "\x1b[0m" for line in L]
+        return [pb + fit(line, panel_width()) + "\x1b[0m" for line in L]
 
     def status_line(self, cols: int) -> str:
         sb = bg((12, 12, 17))
@@ -1594,8 +1692,8 @@ class App:
 def snapshot(cols: int = 110, rows: int = 36) -> None:
     app = App()
     app.cube.apply_all(random_scramble(rng=random.Random(7)))
-    app.ren.w, app.ren.h = cols - PANEL_W, (rows - 1) * 2
-    app.ren.render(app.cube, app.cam, (0, (1,), -0.45))  # mid-way through an R
+    app.ren.w, app.ren.h = cols - panel_width(), (rows - 1) * 2
+    app.ren.render(app.cube, app.cam, (0, (OUTER,), -0.45))  # mid-way through an R
     side = app.panel_lines(rows - 1)
     for r, line in enumerate(app.ren.ansi_rows()):
         print(line + "\x1b[0m" + side[r])
@@ -1603,6 +1701,9 @@ def snapshot(cols: int = 110, rows: int = 36) -> None:
 
 
 def selftest() -> None:
+    size = SIZE
+    configure(3)
+
     def fresh():
         return Cube()
 
@@ -1700,11 +1801,74 @@ def selftest() -> None:
         side = max((k for k in range(3) if k != front), key=lambda k: abs(V[0][k]))
         share = abs(V[0][side]) / (abs(V[0][side]) + abs(V[0][front]) + 1e-9)
         assert abs(share - 0.65) < 0.01 or abs(share - 0.35) < 0.01, share
+
+    # other sizes
+    for n in (2, 4, 5):
+        configure(n)
+        c = fresh()
+        assert len(c.cubies) == n ** 3 and c.is_solved()
+        assert sum(len(x.stickers) for x in c.cubies) == 6 * n * n
+        for name in MOVE_DEFS:
+            c = fresh()
+            c.apply_all([Move(name)] * 4)
+            assert c.is_solved() and c.signature() == fresh().signature(), f"{n}: {name}^4"
+            if name not in "xyz":
+                c.apply(Move(name))
+                assert not c.is_solved(), f"{n}: {name} did nothing"
+        sc = random_scramble(rng=random.Random(n))
+        c = fresh()
+        c.apply_all(sc)
+        assert not c.is_solved()
+        c.apply_all(m.inverse() for m in reversed(sc))
+        assert c.is_solved(), f"{n}: scramble + inverse"
+        for q in SNAP_VIEWS.values():
+            fr = view_frame(q_to_mat(q))
+            for name in MOVE_DEFS:
+                back = remap(remap(Move(name), fr), fr, to_world=False)
+                assert (back.name, back.turns) == (name, 1), (n, name)
+        net = fresh().net()
+        assert all(len(g) == n and all(cell == f for row in g for cell in row) for f, g in net.items())
+        app = App()
+        app.ren.w, app.ren.h = 80, 70
+        for peeks in PEEK_MODES:
+            app.ren.render(app.cube, app.cam, (0, (OUTER,), 0.4), peeks=peeks)
+        assert len(app.panel_lines(40)) == 40
+    configure(4)
+    assert [str(m) for m in parse_moves("R 2R r 3Rw' M x2 2L")] == ["R", "2R", "Rw", "3Rw'", "M", "x2", "2L"]
+    try:
+        parse_moves("3R")
+        raise AssertionError("3R should be rejected on a 4x4 (it's 2L)")
+    except ValueError:
+        pass
+    # x == R 2R' 2L' L' on a 4x4 (all layers following R)
+    a, b = fresh(), fresh()
+    a.apply(Move("x"))
+    b.apply_all(parse_moves("R 2R 2L' L'"))
+    assert a.signature() == b.signature(), "x on 4x4"
+    # dragging an inner sticker up on the front face is 2R
+    app = App()
+    app.ren.w, app.ren.h = 80, 70
+    app.ren.render(app.cube, app.cam)
+    assert str(app.drag_move((0.5, -0.5, 1.5), (0, 0, 1), 0, -6)) == "2R"
+    app.prefix = ""
+    for key in ("2", "r", "w", "U"):
+        app.on_key(key)
+    assert [str(j.move) for j in app.queue] == ["2R", "Uw'"], [str(j.move) for j in app.queue]
+
+    configure(size)
     print("all tests passed")
 
 
-def main() -> None:
+def main(default_size: int = 3) -> None:
     args = sys.argv[1:]
+    size = default_size
+    for i, a in enumerate(args):
+        if a.startswith("--size"):
+            val = a.split("=", 1)[1] if "=" in a else (args[i + 1] if i + 1 < len(args) else "")
+            if not val.isdigit() or not 2 <= int(val) <= 9:
+                sys.exit("--size takes a number from 2 to 9")
+            size = int(val)
+    configure(size)
     if "--selftest" in args:
         return selftest()
     if "--snapshot" in args:
