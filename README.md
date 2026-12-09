@@ -1,37 +1,63 @@
-# Terminal Rubik's Cube
+# cube
 
-Interactive 3×3 cube in the terminal — chunky 3D view, orbit with arrow keys, silhouette peeks.
+A real-time 3D Rubik's Cube that runs in your terminal. It is a single Python file with no dependencies.
+
+![A frame rendered by claude_cube.py, mid-way through a U turn](docs/screenshot.png)
+
+The cube is drawn by a small software rasteriser. Each terminal cell holds two square pixels, using the `▀` half block with separate 24-bit foreground and background colours. That gives you a lit, perspective-correct cube with anti-aliased rounded stickers. Layer turns are animated. You can grab a sticker with the mouse and drag it to turn its layer.
 
 ## Run
 
 ```bash
-python3 rubiks.py
+python3 claude_cube.py
 ```
 
-Preview without the interactive UI:
+You need Python 3.8+ and a terminal with truecolor. Most modern terminals have it: kitty, WezTerm, iTerm2, GNOME Terminal, Alacritty, Windows Terminal (via WSL) and Termux. The mouse features also need SGR mouse reporting, which the same terminals support. Native Windows isn't supported, so use WSL there.
 
 ```bash
-python3 rubiks.py --test
-# or:
-cat demo.ansi   # after generating via --test / scramble in-app
+python3 claude_cube.py --snapshot   # print one frame without the interactive UI
+python3 claude_cube.py --selftest   # run the logic tests
 ```
 
-Needs a terminal with color (truecolor preferred). Stickers are `█` blocks with dark grooves between them so the cube reads as three faces.
+## Features
+
+- **Drag to turn.** Grab any sticker and drag it. The program picks the layer and direction that best match your drag from the current viewing angle. Dragging a centre sticker turns the middle slice.
+- **Free orbit.** Drag the background to spin the cube in any direction, including upside down. A flick keeps it spinning briefly. The scroll wheel zooms.
+- **Controls relative to your view.** `r` always turns the face on your right, wherever the camera is. Typed algorithms work the same way.
+- **Snap views.** The camera settles at angles where one face fills about two thirds of the width and the side face the rest. Arrow keys step between these views.
+- **Peeks.** Shows what's on the hidden sides, so you don't have to keep rotating the cube.
+- **Speedcubing timer.** Space scrambles the cube, and the timer starts on your first turn. It shows moves, TPS (turns per second), best time and a solve celebration.
+- **Full notation.** Face turns, slices (`M E S`), wide turns (`Rw` or `r`), whole-cube rotations (`x y z`), primes and doubles. Press Enter to type a sequence such as `R U R' U'`.
+- **Undo and redo**, a flat map of all six faces and a move history in the side panel.
 
 ## Controls
 
 | Key | Action |
 |-----|--------|
-| `u r f d l b` | CW face turns |
-| `U R F D L B` | CCW turns |
-| `← → ↑ ↓` | orbit the view |
-| `0` | reset camera |
-| `2` then face | 180° |
-| `s` | scramble |
-| `n` | reset cube |
-| `v` | toggle 3D / net |
-| `m` | type moves (`R U R' U'`) |
-| `h` | help |
+| `r u f l d b` | turn the face on your right / top / front / left / bottom / back clockwise |
+| `R U F L D B` (shift) | the same turns counter-clockwise |
+| `m e s` / `M E S` | middle slices |
+| `x y z` / `X Y Z` | rotate the whole cube |
+| mouse drag on a sticker | turn that layer |
+| mouse drag elsewhere | orbit · wheel zooms |
+| arrow keys | orbit (step between views in snap mode) |
+| `g` | toggle snap views |
+| `p` | toggle peeks |
+| `0` | reset the camera |
+| `+` `-` | zoom |
+| space | scramble and arm the timer |
+| Enter | type a move sequence |
+| Backspace / `Ctrl-Z` | undo |
+| `Ctrl-Y` | redo |
+| `Ctrl-N` | reset the cube |
+| `[` `]` | slower / faster turns |
+| Tab | hide the side panel |
+| `?` | help |
 | `q` | quit |
 
-Hidden faces on the silhouette (e.g. L on the left, B on the back of U) show as thin color peeks for edge cubies only.
+## How it works
+
+- **Model.** There are 27 cubies with integer positions. Each sticker is keyed by the world direction it faces. A turn rotates the cubies in a layer by a quarter turn, so animating a turn just means drawing that layer rotated part of the way.
+- **Renderer.** Faces are projected with perspective and filled triangle by triangle with a depth buffer. They are lit with Lambert shading plus a specular highlight. Sticker edges are anti-aliased by measuring each pixel's distance from a rounded rectangle.
+- **Output.** Pairs of pixel rows become one row of `▀` cells. A colour escape code is only sent when the colour changes. Each frame is written in one go using synchronized output to avoid tearing.
+- **Camera.** A quaternion trackball, so there is no gimbal lock and no limit on how far you can spin. Relative controls work out which cube face points right, up and toward you, then translate your move into the cube's own frame.
