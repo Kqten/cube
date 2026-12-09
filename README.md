@@ -24,8 +24,8 @@ python3 claude_cube.py --selftest   # run the logic tests
 - **Drag to turn.** Grab any sticker and drag it. The program picks the layer and direction that best match your drag from the current viewing angle. Dragging a centre sticker turns the middle slice.
 - **Free orbit.** Drag the background to spin the cube in any direction, including upside down. A flick keeps it spinning briefly. The scroll wheel zooms.
 - **Controls relative to your view.** `r` always turns the face on your right, wherever the camera is. Typed algorithms work the same way.
-- **Snap views.** The camera settles at angles where one face fills about two thirds of the width and the side face the rest. Arrow keys step between these views.
-- **Peeks.** Shows what's on the hidden sides, so you don't have to keep rotating the cube.
+- **Snap views.** The camera settles at angles where one face fills about 65% of the width and its neighbour 35%, with a gentle tilt so the top face shows a little. Left and right arrows walk around the cube in 8 stops. Up and down roll it over while the side face stays in view.
+- **Peeks.** See the hidden sides without rotating the cube. *Edge* mode makes the stickers thick, so the stickers on hidden faces poke out past the cube's outline. *Face* mode floats each hidden face beside the cube, X-ray style.
 - **Speedcubing timer.** Space scrambles the cube, and the timer starts on your first turn. It shows moves, TPS (turns per second), best time and a solve celebration.
 - **Full notation.** Face turns, slices (`M E S`), wide turns (`Rw` or `r`), whole-cube rotations (`x y z`), primes and doubles. Press Enter to type a sequence such as `R U R' U'`.
 - **Undo and redo**, a flat map of all six faces and a move history in the side panel.
@@ -42,7 +42,8 @@ python3 claude_cube.py --selftest   # run the logic tests
 | mouse drag elsewhere | orbit · wheel zooms |
 | arrow keys | orbit (step between views in snap mode) |
 | `g` | toggle snap views |
-| `p` | toggle peeks |
+| `p` | cycle peeks: off → edges → faces |
+| `a` | toggle anti-aliasing (smooth or crisp pixels) |
 | `0` | reset the camera |
 | `+` `-` | zoom |
 | space | scramble and arm the timer |

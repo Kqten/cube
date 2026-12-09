@@ -388,18 +388,32 @@ def _cube_group() -> list[tuple]:
     return out
 
 
-# Snap views: tilt so one face shows ~65% of the width and its neighbour ~35%
-# (tan θ = 35/65), and the same split vertically for the top or bottom face.
-SNAP = math.degrees(math.atan(35 / 65))  # ≈ 28.3°
-HOME = q_mul(q_axis(0, SNAP), q_axis(1, -SNAP))  # F front, R and U showing
-SNAP_VIEWS = [
-    q_from_mat(mat_mul(q_to_mat(q_mul(q_axis(0, ps * SNAP), q_axis(1, ys * SNAP))), g))
-    for g in _cube_group() for ps in (1, -1) for ys in (1, -1)
-]
+# Snap views: turn so one face shows ~65% of the width and its neighbour ~35%
+# (tan θ = 35/65), and tilt a little less so the top/bottom face stays modest.
+SNAP_YAW = math.degrees(math.atan(35 / 65))  # ≈ 28.3°
+SNAP_PITCH = 20.0
+HOME = q_mul(q_axis(0, SNAP_PITCH), q_axis(1, -SNAP_YAW))  # F front, R and U showing
+CUBE_GROUP = _cube_group()
+
+
+def _snap_quat(g: int, ys: int, ps: int) -> tuple:
+    """Snap view: cube orientation CUBE_GROUP[g], seen turned ys·yaw and tilted ps·pitch."""
+    tilt = q_mul(q_axis(0, ps * SNAP_PITCH), q_axis(1, ys * SNAP_YAW))
+    return q_norm(q_mul(tilt, q_from_mat(CUBE_GROUP[g])))
+
+
+SNAP_VIEWS = {(g, ys, ps): _snap_quat(g, ys, ps)
+              for g in range(len(CUBE_GROUP)) for ys in (1, -1) for ps in (1, -1)}
 
 
 def nearest_snap(q: tuple) -> tuple:
-    return max(SNAP_VIEWS, key=lambda c: abs(q_dot(q, c)))
+    """The (g, ys, ps) key of the snap view closest to orientation q."""
+    return max(SNAP_VIEWS, key=lambda k: abs(q_dot(q, SNAP_VIEWS[k])))
+
+
+def _group_index(m: tuple) -> int:
+    key = tuple(tuple(round(v) for v in row) for row in m)
+    return CUBE_GROUP.index(key)
 
 
 class Camera:
@@ -425,27 +439,24 @@ class Camera:
         self.v_yaw = self.v_pitch = 0.0
 
     def snap(self) -> None:
-        self.qt = nearest_snap(self.qt)
+        self.qt = SNAP_VIEWS[nearest_snap(self.qt)]
         self.v_yaw = self.v_pitch = 0.0
 
     def step(self, axis: int, sign: int) -> None:
-        """Arrow keys in snap mode: go to the nearest snap view reached by turning
-        (roughly) about the given screen axis, keeping the other split intact."""
-        cur = nearest_snap(self.qt)
-        inv = (cur[0], -cur[1], -cur[2], -cur[3])
-        best = None
-        for cand in SNAP_VIEWS:
-            r = q_mul(cand, inv)
-            if r[0] < 0:
-                r = tuple(-c for c in r)
-            ang = 2 * math.degrees(math.acos(min(1.0, r[0])))
-            if ang < 1:
-                continue
-            ax = q_norm((0.0,) + r[1:])[1:]
-            if ax[axis] * sign > 0.8 and (best is None or ang < best[0]):
-                best = (ang, cand)
-        if best:
-            self.qt = best[1]
+        """Arrow keys in snap mode. Each view is (orientation, left/right, up/down):
+        a step first swaps which side shows; past that, it rolls the cube a
+        quarter turn and shows the near side again. Left/right walks round the
+        cube in 8 stops; up/down rolls it front→bottom→back→top, side face kept."""
+        g, ys, ps = nearest_snap(self.qt)
+        cur = ps if axis == 0 else ys
+        if cur == -sign:
+            cur = sign
+        else:
+            cur = -sign
+            quarter = axis_matrix(axis, sign * math.pi / 2)
+            g = _group_index(mat_mul(quarter, CUBE_GROUP[g]))
+        key = (g, ys, cur) if axis == 0 else (g, cur, ps)
+        self.qt = SNAP_VIEWS[key]
 
     def update(self, dt: float, dragging: bool) -> None:
         if not dragging and (self.v_yaw or self.v_pitch):
@@ -494,7 +505,10 @@ PEEK_SHOW = 0.25      # show a peek once its face is this hidden (view-space z o
 PEEK_DIST = 3.55      # how far from the centre peeks float, in cube units
 PEEK_SCALE = 0.6
 PEEK_TILT = 0.75      # how far peeks turn to face the viewer (1 = flat on)
-PEEK_FIT = 0.64       # shrink the scene so peeks fit
+PEEK_FIT = {None: 1.0, "edges": 0.9, "faces": 0.64}  # shrink the scene so peeks fit
+PEEK_THICK = 0.4      # sticker thickness in edge-peek mode, in cubie widths
+THICK_FADE = 0.3      # faces turned further towards you than this stay flat
+PEEK_MODES = [None, "edges", "faces"]
 
 
 def _rotation_between(a: tuple, b: tuple, amount: float = 1.0) -> tuple:
@@ -536,6 +550,8 @@ class Renderer:
         self._view = None
         self._focal = 1.0
         self.fit = 1.0  # extra scale so peeks have room
+        self.antialias = True
+        self._thick = 0.0
 
     # ── setup ──────────────────────────────────────────────────────────────
     def focal(self, zoom: float) -> float:
@@ -575,7 +591,7 @@ class Renderer:
         return self.w / 2 + vx * s, self.h / 2 - vy * s
 
     # ── frame ──────────────────────────────────────────────────────────────
-    def render(self, cube: Cube, cam: Camera, anim=None, particles=(), peeks=False) -> None:
+    def render(self, cube: Cube, cam: Camera, anim=None, particles=(), peeks=None) -> None:
         """anim = (axis, layers, angle_radians) for the layer currently turning."""
         W, H = self.w, self.h
         if W <= 0 or H <= 0:
@@ -585,6 +601,7 @@ class Renderer:
         self._buf = (self.bg[:], [0.0] * (W * H), [0] * (W * H))
         V = cam.matrix()
         self._view, self._focal = V, self.focal(zoom)
+        self._thick = PEEK_THICK if peeks == "edges" else 0.0
 
         A = axis_matrix(anim[0], anim[2]) if anim else None
         VA = mat_mul(V, A) if anim else None
@@ -604,7 +621,7 @@ class Renderer:
             for n, letter in faces:
                 self._face(M, p, n, letter, idx * 8 + NORMAL_INDEX[n] + 1)
 
-        if peeks:
+        if peeks == "faces":
             self._peeks(cube, V, anim, A)
 
         color = self._buf[0]
@@ -669,6 +686,13 @@ class Renderer:
             cvx = m00 * fx + m01 * fy + m02 * fz
             cvy = m10 * fx + m11 * fy + m12 * fz
             cvz = m20 * fx + m21 * fy + m22 * fz
+            if self._thick and letter is not None:
+                # thick stickers: faces seen edge-on or from behind get raised
+                # slabs whose sides peek out past the silhouette
+                fade = 1.0 - nz / THICK_FADE
+                if fade > 0:
+                    fade = 1.0 if fade >= 1 else fade * fade * (3 - 2 * fade)
+                    self._slab(M, p, n, letter, self._thick * fade, pid, nz)
             if -nx * cvx - ny * cvy + nz * (DIST - cvz) <= 0:
                 return  # back face
 
@@ -707,6 +731,52 @@ class Renderer:
         self._tri(color, depth, pick, a, b, c, 0, 0, 1, 0, 1, 1, palette, plastic, pid)
         self._tri(color, depth, pick, a, c, d, 0, 0, 1, 1, 0, 1, palette, plastic, pid)
 
+    def _slab(self, M, p, n, letter, t, pid, nz) -> None:
+        """A sticker as a solid tile of thickness t standing proud of its face."""
+        inset = 1 - 2 * (0.5 - STICKER_HALF)
+        cx_, cy_, cz_ = p[0] + 0.5 * n[0], p[1] + 0.5 * n[1], p[2] + 0.5 * n[2]
+        base = [(cx_ + (o[0] - 0.5 * n[0]) * inset, cy_ + (o[1] - 0.5 * n[1]) * inset,
+                 cz_ + (o[2] - 0.5 * n[2]) * inset) for o in FACE_CORNERS[n]]
+        top = [(x + t * n[0], y + t * n[1], z + t * n[2]) for x, y, z in base]
+        rgb = STICKER_RGB[letter]
+        for i in range(4):
+            j = (i + 1) % 4
+            mid = [(base[i][k] + base[j][k]) / 2 - (cx_, cy_, cz_)[k] for k in range(3)]
+            wall_n = normalize(mid)
+            self._quad(M, (base[i], base[j], top[j], top[i]), wall_n, rgb, pid, 0.8)
+        if nz > 0:
+            self._quad(M, top, n, rgb, pid, 1.0)
+
+    def _quad(self, M, pts, normal, rgb, pid, shade) -> None:
+        """A flat-coloured quad (world-space corners), lit and back-face culled."""
+        (m00, m01, m02), (m10, m11, m12), (m20, m21, m22) = M
+        nx = m00 * normal[0] + m01 * normal[1] + m02 * normal[2]
+        ny = m10 * normal[0] + m11 * normal[1] + m12 * normal[2]
+        nz = m20 * normal[0] + m21 * normal[1] + m22 * normal[2]
+        view = []
+        for wx, wy, wz in pts:
+            view.append((m00 * wx + m01 * wy + m02 * wz,
+                         m10 * wx + m11 * wy + m12 * wz,
+                         m20 * wx + m21 * wy + m22 * wz))
+        cvx = sum(v[0] for v in view) / 4
+        cvy = sum(v[1] for v in view) / 4
+        cvz = sum(v[2] for v in view) / 4
+        if -nx * cvx - ny * cvy + nz * (DIST - cvz) <= 0:
+            return
+        lx, ly, lz = LIGHT
+        lam = nx * lx + ny * ly + nz * lz
+        k = (AMBIENT + DIFFUSE * (lam if lam > 0 else 0)) * shade
+        col = pack(tuple(ch * k for ch in rgb))
+        f, cx, cy = self._focal, self.w * 0.5, self.h * 0.5
+        sp = []
+        for vx, vy, vz in view:
+            iz = 1.0 / (DIST - vz)
+            sp.append((cx + vx * f * iz, cy - vy * f * iz, iz))
+        color, depth, pick = self._buf
+        a, b, c, d = sp
+        self._tri(color, depth, pick, a, b, c, 0, 0, 1, 0, 1, 1, None, col, pid)
+        self._tri(color, depth, pick, a, c, d, 0, 0, 1, 1, 0, 1, None, col, pid)
+
     def _tri(self, color, depth, pick, p0, p1, p2,
              u0, v0, u1, v1, u2, v2, palette, plastic, pid) -> None:
         W, H = self.w, self.h
@@ -727,7 +797,7 @@ class Renderer:
         dwdy = ((w2 - w0) * dx1 - (w1 - w0) * dx2) * inv
         # pixels per uv unit, for anti-aliasing sticker edges
         px_uv = max(math.hypot(dudx, dvdx), math.hypot(dudy, dvdy), 1e-6)
-        aa = 1.0 / px_uv
+        aa = 1.0 / px_uv if self.antialias else 1e9
         core, rad = STICKER_CORE, STICKER_RADIUS
         levels = AA_LEVELS
 
@@ -885,7 +955,7 @@ HELP_LINES = [
     ("", "wheel to zoom"),
     ("VIEW", "arrows orbit  0 reset"),
     ("", "+ - zoom"),
-    ("", "g snap views  p peeks"),
+    ("", "g snap  p peeks  a aa"),
     ("", ""),
     ("CUBE", "space  scramble"),
     ("", "enter  type moves"),
@@ -944,7 +1014,7 @@ class App:
         self.show_help = False
         self.show_panel = True
         self.snap = False                  # snap the view to 65/35 angles
-        self.peeks = False                 # float hidden faces beside the cube
+        self.peeks = None                  # None | "edges" (thick stickers) | "faces"
         self.prompt: str | None = None
         self.msg, self.msg_until = "", 0.0
         self.particles: list[list] = []
@@ -1224,9 +1294,15 @@ class App:
                 self.cam.snap()
             self.flash("Snap view " + ("on: arrows step between views" if self.snap else "off"), 2.5)
         elif k == "p":
-            self.peeks = not self.peeks
-            self.flash("Peeks " + ("on: hidden faces float beside the cube, X-ray style"
-                                   if self.peeks else "off"), 2.5)
+            self.peeks = PEEK_MODES[(PEEK_MODES.index(self.peeks) + 1) % len(PEEK_MODES)]
+            self.flash({None: "Peeks off",
+                        "edges": "Edge peeks: thick stickers show hidden faces at the silhouette",
+                        "faces": "Face peeks: hidden faces float beside the cube, X-ray style",
+                        }[self.peeks], 3)
+        elif k == "a":
+            self.ren.antialias = not self.ren.antialias
+            self.view_dirty = True
+            self.flash("Anti-aliasing " + ("on" if self.ren.antialias else "off: crisp pixels"), 2)
         elif k == " ":
             self.scramble()
         elif k in ("\r", "\n"):
@@ -1349,7 +1425,9 @@ class App:
         add(f"  {fg(DIM)}front {swatch(fk, fs)}  {fg(DIM)}top {swatch(uk, us)}"
             f"  {fg(DIM)}right {swatch(rk, rs)}")
         on = lambda b: f"{fg(GOOD)}on " if b else f"{fg(DIM)}off"
-        add(f"  {fg(DIM)}g {fg(INK)}snap {on(self.snap)}   {fg(DIM)}p {fg(INK)}peeks {on(self.peeks)}")
+        peek = f"{fg(GOOD)}{self.peeks}" if self.peeks else f"{fg(DIM)}off"
+        add(f"  {fg(DIM)}g {fg(INK)}snap {on(self.snap)}  {fg(DIM)}p {fg(INK)}peek {peek}"
+            f"  {fg(DIM)}a {fg(INK)}aa {on(self.ren.antialias)}")
         add("")
 
         if self.show_help:
@@ -1457,7 +1535,7 @@ class App:
                 was_anim = self.cur is not None
                 self.step_anim(now)
                 self.cam.update(dt, dragging=bool(self.drag and not self.drag["target"]))
-                fit = PEEK_FIT if self.peeks else 1.0
+                fit = PEEK_FIT[self.peeks]
                 if abs(self.ren.fit - fit) > 1e-3:
                     self.ren.fit += (fit - self.ren.fit) * (1 - math.exp(-10 * dt))
                     self.view_dirty = True
@@ -1591,7 +1669,7 @@ def selftest() -> None:
     app.play(parse_moves("U R"))
     assert [j.move.name for j in app.queue] == ["D", "R"], [j.move.name for j in app.queue]
     # relative <-> world round-trips for every move in every snap view
-    for q in SNAP_VIEWS:
+    for q in SNAP_VIEWS.values():
         fr = view_frame(q_to_mat(q))
         for name in MOVE_DEFS:
             for t in (1, -1, 2):
@@ -1603,10 +1681,13 @@ def selftest() -> None:
                 b.apply(remap(m.inverse(), fr))
                 b.apply_all([remap(m, fr)] * 2)
                 assert a.signature() == b.signature()
-    # snap views really are 65/35: front face ≈ 0.78 of view, sides ≈ 0.42/0.47
-    for q in SNAP_VIEWS[:8]:
-        zs = sorted((abs(r) for r in q_to_mat(q)[2]), reverse=True)
-        assert abs(zs[0] - 0.783) < 0.01, zs
+    # snap views: horizontally the front face takes ~65% of the width, the side ~35%
+    for q in SNAP_VIEWS.values():
+        V = q_to_mat(q)
+        front = max(range(3), key=lambda k: abs(V[2][k]))
+        side = max((k for k in range(3) if k != front), key=lambda k: abs(V[0][k]))
+        share = abs(V[0][side]) / (abs(V[0][side]) + abs(V[0][front]) + 1e-9)
+        assert abs(share - 0.65) < 0.01 or abs(share - 0.35) < 0.01, share
     print("all tests passed")
 
 
