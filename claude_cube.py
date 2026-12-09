@@ -423,26 +423,30 @@ def _cube_group() -> list[tuple]:
 
 
 # Snap views: turn so one face shows ~65% of the width and its neighbour ~35%
-# (tan θ = 35/65), and tilt a little less so the top/bottom face stays modest.
+# (tan θ = 35/65), tilted 22.5° so the top face shows a little. Up/down tip in
+# 45° steps about the screen's horizontal axis, so the tilts are ±22.5° (clean
+# views from above / below) and ±67.5° (looking mostly at the top / bottom).
 SNAP_YAW = math.degrees(math.atan(35 / 65))  # ≈ 28.3°
-SNAP_PITCH = 20.0
+SNAP_PITCH = 22.5
+SNAP_TILTS = (22.5, -22.5, 67.5, -67.5)
 HOME = q_mul(q_axis(0, SNAP_PITCH), q_axis(1, -SNAP_YAW))  # F front, R and U showing
 CUBE_GROUP = _cube_group()
 
 
-def _snap_quat(g: int, ys: int, ps: int) -> tuple:
-    """Snap view: cube orientation CUBE_GROUP[g], seen turned ys·yaw and tilted ps·pitch."""
-    tilt = q_mul(q_axis(0, ps * SNAP_PITCH), q_axis(1, ys * SNAP_YAW))
+def _snap_quat(g: int, ys: int, tilt_deg: float) -> tuple:
+    """Snap view: cube orientation CUBE_GROUP[g], turned ys·yaw, tilted tilt_deg."""
+    tilt = q_mul(q_axis(0, tilt_deg), q_axis(1, ys * SNAP_YAW))
     return q_norm(q_mul(tilt, q_from_mat(CUBE_GROUP[g])))
 
 
-SNAP_VIEWS = {(g, ys, ps): _snap_quat(g, ys, ps)
-              for g in range(len(CUBE_GROUP)) for ys in (1, -1) for ps in (1, -1)}
+SNAP_VIEWS = {(g, ys, t): _snap_quat(g, ys, t)
+              for g in range(len(CUBE_GROUP)) for ys in (1, -1) for t in SNAP_TILTS}
 
 
 def nearest_snap(q: tuple) -> tuple:
-    """The (g, ys, ps) key of the snap view closest to orientation q."""
-    return max(SNAP_VIEWS, key=lambda k: abs(q_dot(q, SNAP_VIEWS[k])))
+    """The (g, ys, tilt) key of the snap view closest to orientation q (the
+    gentler tilt wins a tie, so a cube tipped past upside down reads upright)."""
+    return max(SNAP_VIEWS, key=lambda k: (round(abs(q_dot(q, SNAP_VIEWS[k])), 9), -abs(k[2])))
 
 
 def _group_index(m: tuple) -> int:
@@ -477,24 +481,22 @@ class Camera:
         self.v_yaw = self.v_pitch = 0.0
 
     def step(self, axis: int, sign: int) -> None:
-        """Arrow keys in snap mode. Each view is (orientation, left/right, up/down).
+        """Arrow keys in snap mode.
 
-        Left/right first swaps which side face shows, then turns the cube a
-        quarter: 8 stops around. Up/down always rolls the cube a quarter turn and
-        tilts to show the face that just left the front, so repeated presses
-        tumble it steadily instead of rocking back and forth."""
-        g, ys, ps = nearest_snap(self.qt)
-        roll = True
-        if axis == 1 and ys == -sign:
-            ys, roll = sign, False
-        elif axis == 1:
-            ys = -sign
+        Left/right: first swap which side face shows, then turn the cube a
+        quarter, so 8 stops around, at whatever tilt you're at. Up/down: always
+        tip 45° about the screen's horizontal axis. ↑ tips the front up, so one
+        press shows the bottom and ↓ tips straight back; keep going to tumble."""
+        if axis == 0:
+            self.qt = SNAP_VIEWS[nearest_snap(q_mul(q_axis(0, sign * 45), self.qt))]
+            return
+        g, ys, tilt = nearest_snap(self.qt)
+        if ys == -sign:
+            ys = sign
         else:
-            ps = -sign
-        if roll:
-            quarter = axis_matrix(axis, sign * math.pi / 2)
-            g = _group_index(mat_mul(quarter, CUBE_GROUP[g]))
-        self.qt = SNAP_VIEWS[(g, ys, ps)]
+            ys = -sign
+            g = _group_index(mat_mul(axis_matrix(1, sign * math.pi / 2), CUBE_GROUP[g]))
+        self.qt = SNAP_VIEWS[(g, ys, tilt)]
 
     def update(self, dt: float, dragging: bool) -> None:
         if not dragging and (self.v_yaw or self.v_pitch):
@@ -1795,12 +1797,40 @@ def selftest() -> None:
                 b.apply_all([remap(m, fr)] * 2)
                 assert a.signature() == b.signature()
     # snap views: horizontally the front face takes ~65% of the width, the side ~35%
-    for q in SNAP_VIEWS.values():
+    for key, q in SNAP_VIEWS.items():
+        if abs(key[2]) != SNAP_PITCH:
+            continue  # the steep tilts look mostly at the top or bottom face
         V = q_to_mat(q)
         front = max(range(3), key=lambda k: abs(V[2][k]))
         side = max((k for k in range(3) if k != front), key=lambda k: abs(V[0][k]))
         share = abs(V[0][side]) / (abs(V[0][side]) + abs(V[0][front]) + 1e-9)
         assert abs(share - 0.65) < 0.01 or abs(share - 0.35) < 0.01, share
+
+    # snap stepping: ↑ tips 45° to peek at the bottom, ↓ tips back; every press
+    # is the same 45°; two make a clean quarter roll; any sequence retraces home
+    cam = Camera()
+    cam.step(0, -1)
+    V = q_to_mat(cam.qt)
+    assert -V[2][1] > 0.3 and V[2][2] > 0.5, "↑ should show D under F"
+    cam.step(0, 1)
+    assert q_angle(cam.qt, HOME) < 1e-6
+    cam.step(0, -1)
+    assert q_angle(cam.qt, SNAP_VIEWS[(nearest_snap(HOME)[0], -1, -SNAP_PITCH)]) < 1e-6, \
+        "one ↑ is exactly the home view seen from below"
+    cam.step(0, -1)
+    assert q_to_mat(cam.qt)[2][1] < -0.7, "two ↑: mostly looking at the bottom (D)"
+    for keys in ([(0, -1)] * 8, [(0, 1)] * 3, [(1, 1)] * 3, [(0, -1), (1, 1), (0, -1)],
+                 [(0, 1), (0, 1), (0, -1)]):
+        cam = Camera()
+        prev = cam.qt
+        for k in keys:
+            cam.step(*k)
+            if k[0] == 0:
+                assert abs(q_angle(prev, cam.qt) - 45) < 1e-6, "every tip is 45°"
+            prev = cam.qt
+        for axis, sign in reversed(keys):
+            cam.step(axis, -sign)
+        assert q_angle(cam.qt, HOME) < 1e-6, keys
 
     # other sizes
     for n in (2, 4, 5):
